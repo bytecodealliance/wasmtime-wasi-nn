@@ -12,7 +12,7 @@ use ort::{
     inputs,
     session::{Session, SessionInputValue, builder::GraphOptimizationLevel},
     value::{
-        Outlet, PrimitiveTensorElementType, Shape as OrtShape, Tensor as OrtTensor,
+        DynValue, Outlet, PrimitiveTensorElementType, Shape as OrtShape, Tensor as OrtTensor,
         TensorElementType, ValueType,
     },
 };
@@ -186,13 +186,6 @@ impl BackendExecutionContext for OnnxExecutionContext {
         &mut self,
         inputs: Option<Vec<NamedTensor>>,
     ) -> Result<Option<Vec<NamedTensor>>, BackendError> {
-        fn dimensions_as_u32(shape: &OrtShape) -> Result<Vec<u32>, BackendError> {
-            (*shape)
-                .iter()
-                .map(|d| if *d == -1 { Ok(1) } else { convert_i64(d) })
-                .collect()
-        }
-
         match inputs {
             // WIT
             Some(inputs) => {
@@ -241,17 +234,8 @@ impl BackendExecutionContext for OnnxExecutionContext {
 
                 let mut output_tensors = Vec::new();
                 for i in 0..self.outputs.len() {
-                    // TODO: fix preexisting gap--this only handles f32 tensors.
-                    let (shape, data): (&OrtShape, &[f32]) =
-                        session_outputs[i].try_extract_tensor()?;
-                    let f32s = data.to_vec();
                     let output = &mut self.outputs[i];
-                    let dimensions: Vec<u32> = dimensions_as_u32(shape)?;
-                    let tensor = Tensor {
-                        dimensions,
-                        ty: output.shape.ty,
-                        data: f32_vec_to_bytes(f32s),
-                    };
+                    let tensor = to_output_tensor(&session_outputs[i], output.shape.ty)?;
                     output.tensor.replace(tensor.clone());
                     output_tensors.push(NamedTensor {
                         name: output.shape.name.clone(),
@@ -270,17 +254,9 @@ impl BackendExecutionContext for OnnxExecutionContext {
                 let mut session = self.session.lock().unwrap();
                 let session_outputs = session.run(session_inputs.as_slice())?;
                 for i in 0..self.outputs.len() {
-                    // TODO: fix preexisting gap--this only handles f32 tensors.
-                    let (shape, data): (&OrtShape, &[f32]) =
-                        session_outputs[i].try_extract_tensor()?;
-                    let f32s = data.to_vec();
                     let output = &mut self.outputs[i];
-                    let dimensions: Vec<u32> = dimensions_as_u32(shape)?;
-                    output.tensor.replace(Tensor {
-                        dimensions,
-                        ty: output.shape.ty,
-                        data: f32_vec_to_bytes(f32s),
-                    });
+                    let tensor = to_output_tensor(&session_outputs[i], output.shape.ty)?;
+                    output.tensor.replace(tensor);
                 }
                 Ok(None)
             }
@@ -392,6 +368,13 @@ fn convert_i64(i: &i64) -> Result<u32, BackendError> {
     })
 }
 
+fn dimensions_as_u32(shape: &OrtShape) -> Result<Vec<u32>, BackendError> {
+    (*shape)
+        .iter()
+        .map(|d| if *d == -1 { Ok(1) } else { convert_i64(d) })
+        .collect()
+}
+
 impl TryFrom<TensorElementType> for TensorType {
     type Error = BackendError;
     fn try_from(ty: TensorElementType) -> Result<Self, Self::Error> {
@@ -459,6 +442,38 @@ where
     Ok(inputs![ort_tensor])
 }
 
+/// Convert an ONNX session output to a wasi-nn tensor of type `ty`, the type
+/// that the model declares for that output.
+fn to_output_tensor(value: &DynValue, ty: TensorType) -> Result<Tensor, BackendError> {
+    match ty {
+        TensorType::Fp16 => from_ort_output(value, ty, f16::to_le_bytes),
+        TensorType::Fp32 => from_ort_output(value, ty, f32::to_le_bytes),
+        TensorType::Fp64 => from_ort_output(value, ty, f64::to_le_bytes),
+        TensorType::Bf16 => from_ort_output(value, ty, bf16::to_le_bytes),
+        TensorType::U8 => from_ort_output(value, ty, u8::to_le_bytes),
+        TensorType::I32 => from_ort_output(value, ty, i32::to_le_bytes),
+        TensorType::I64 => from_ort_output(value, ty, i64::to_le_bytes),
+    }
+}
+
+/// Create a wasi-nn tensor of type `ty` from an ONNX output of element type
+/// `T`. Encode each element with `to_le_bytes`.
+fn from_ort_output<T, const N: usize>(
+    value: &DynValue,
+    ty: TensorType,
+    to_le_bytes: fn(T) -> [u8; N],
+) -> Result<Tensor, BackendError>
+where
+    T: PrimitiveTensorElementType + Copy,
+{
+    let (shape, elements) = value.try_extract_tensor::<T>()?;
+    Ok(Tensor {
+        dimensions: dimensions_as_u32(shape)?,
+        ty,
+        data: elements.iter().copied().flat_map(to_le_bytes).collect(),
+    })
+}
+
 /// Return the number of bytes in a tensor of type `ty` with the given
 /// dimensions.
 fn byte_count(dimensions: &[u32], ty: TensorType) -> wasmtime::Result<usize> {
@@ -478,10 +493,6 @@ fn bytes_per_element(ty: TensorType) -> usize {
         TensorType::Fp32 | TensorType::I32 => 4,
         TensorType::Fp64 | TensorType::I64 => 8,
     }
-}
-
-pub fn f32_vec_to_bytes(data: Vec<f32>) -> Vec<u8> {
-    data.into_iter().flat_map(f32::to_le_bytes).collect()
 }
 
 /// Returns whether the dimension is dynamic.
@@ -579,5 +590,78 @@ mod tests {
         // A partial element after the last whole one is an error, not data to drop.
         let slot = input_slot(TensorType::I64, vec![1], vec![0; 9]);
         assert!(to_input_value(&slot).is_err());
+    }
+
+    /// Convert an ONNX tensor that holds `values` to a wasi-nn tensor of type
+    /// `ty`. Then check that the result has the same shape and values.
+    fn check_output<T, const N: usize>(ty: TensorType, values: &[T], to_le_bytes: fn(T) -> [u8; N])
+    where
+        T: PrimitiveTensorElementType + Copy + Debug + 'static,
+    {
+        let len = values.len();
+        let shape = vec![1, i64::try_from(len).unwrap()];
+        let value = OrtTensor::<T>::from_array((shape, values.to_vec()))
+            .unwrap()
+            .into_dyn();
+        let tensor = to_output_tensor(&value, ty).unwrap();
+        assert_eq!(tensor.dimensions, [1, u32::try_from(len).unwrap()]);
+        assert_eq!(tensor.ty, ty);
+        let expected: Vec<u8> = values.iter().copied().flat_map(to_le_bytes).collect();
+        assert_eq!(tensor.data, expected);
+    }
+
+    #[test]
+    fn to_output_tensor_keeps_values_exact() {
+        // `0.1` and `2^53 + 1` change if the data goes through a narrower type.
+        check_output(
+            TensorType::Fp16,
+            &[f16::MIN, f16::from_f32(-1.5), f16::from_f32(0.1), f16::MAX],
+            f16::to_le_bytes,
+        );
+        check_output(
+            TensorType::Fp32,
+            &[f32::MIN, -1.5, 0.1, f32::MAX],
+            f32::to_le_bytes,
+        );
+        check_output(
+            TensorType::Fp64,
+            &[f64::MIN, -1.5, 0.1, f64::MAX],
+            f64::to_le_bytes,
+        );
+        check_output(
+            TensorType::Bf16,
+            &[
+                bf16::MIN,
+                bf16::from_f32(-1.5),
+                bf16::from_f32(0.1),
+                bf16::MAX,
+            ],
+            bf16::to_le_bytes,
+        );
+        check_output(TensorType::U8, &[0, 1, 254, u8::MAX], u8::to_le_bytes);
+        check_output(
+            TensorType::I32,
+            &[i32::MIN, -1, 0, i32::MAX],
+            i32::to_le_bytes,
+        );
+        check_output(
+            TensorType::I64,
+            &[i64::MIN, -1, (1 << 53) + 1, i64::MAX],
+            i64::to_le_bytes,
+        );
+    }
+
+    #[test]
+    fn to_output_tensor_rejects_wrong_types() {
+        let f32_value = OrtTensor::<f32>::from_array((vec![1], vec![0.0]))
+            .unwrap()
+            .into_dyn();
+        // The element type must match the declared type, even at the same width.
+        assert!(to_output_tensor(&f32_value, TensorType::I32).is_err());
+
+        let f16_value = OrtTensor::<f16>::from_array((vec![1], vec![f16::ZERO]))
+            .unwrap()
+            .into_dyn();
+        assert!(to_output_tensor(&f16_value, TensorType::Bf16).is_err());
     }
 }
